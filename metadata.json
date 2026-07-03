@@ -1,0 +1,6 @@
+{
+  "name": "Hybrid-Cloud LLM Gateway",
+  "description": "An interactive DevOps control plane, gateway simulator, and Kubernetes/Docker/Prometheus config exporter for a production-grade LLM Gateway with semantic caching.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

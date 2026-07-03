@@ -1,0 +1,253 @@
+# ============================================================================
+# HYBRID-CLOUD LLM GATEWAY KUBERNETES MANIFESTS
+# ============================================================================
+# This file includes configurations for:
+# 1. ConfigMap & Secret (Configuration & Credentials)
+# 2. Host Networking Services & Endpoints (The technically challenging part!)
+# 3. FastAPI LLM Gateway Deployment (With readiness/liveness probes)
+# 4. Gateway ClusterIP Service (For internal traffic & Prometheus scraping)
+# ============================================================================
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-gateway-config
+  namespace: default
+  labels:
+    app: llm-gateway
+data:
+  OLLAMA_MODEL: "mistral"
+  EMBEDDING_MODEL: "nomic-embed-text"
+  CACHE_SIMILARITY_THRESHOLD: "0.85"
+  # Target Kubernetes Services that proxy to our Host OS services
+  OLLAMA_URL: "http://ollama-host-service:11434"
+  MONGO_URI: "mongodb://mongodb-host-service:27017"
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: llm-gateway-secrets
+  namespace: default
+  labels:
+    app: llm-gateway
+type: Opaque
+data:
+  # Base64 encoded placeholders. For production, inject these via Vault or sealed secrets.
+  # "mongodb://mongodb-host-service:27017" in base64: bW9uZ29kYjovL21vbmdvZGItaG9zdC1zZXJ2aWNlOjI3MDE3
+  # "http://ollama-host-service:11434" in base64: aHR0cDovL29sbGFtYS1ob3N0LXNlcnZpY2U6MTE0MzQ=
+  MONGO_URI_SECRET: bW9uZ29kYjovL21vbmdvZGItaG9zdC1zZXJ2aWNlOjI3MDE3
+  OLLAMA_URL_SECRET: aHR0cDovL29sbGFtYS1ob3N0LXNlcnZpY2U6MTE0MzQ=
+
+# ============================================================================
+# NETWORKING SCHEMA: HOW PODS TALK TO THE HOST OS (Ollama & MongoDB)
+# ============================================================================
+# To let a cluster pod access a service running on localhost of your Host OS:
+# We create a Headless/Selectorless Kubernetes Service accompanied by an Endpoints
+# resource pointing to the host's virtual bridge gateway IP (e.g. host.docker.internal,
+# or the standard Docker/Minikube host bridge IP 192.168.49.1, 172.17.0.1, or 10.0.2.2).
+# ============================================================================
+
+# --- APPROACH A: KUBERNETES ENDPOINTS (Highly Recommended & Production-Grade) ---
+# This creates a virtual service endpoint mapping to the host's local bridge IP.
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama-host-service
+  namespace: default
+spec:
+  ports:
+    - name: http
+      port: 11434
+      targetPort: 11434
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: ollama-host-service
+  namespace: default
+subsets:
+  - addresses:
+      # Change this IP to match your local setup:
+      # - minikube (docker driver): 192.168.49.1
+      # - minikube (virtualbox): 10.0.2.2
+      # - Docker Desktop bridge: 192.168.65.2
+      # - Standard linux bridge: 172.17.0.1
+      - ip: 192.168.49.1
+    ports:
+      - port: 11434
+        name: http
+        protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb-host-service
+  namespace: default
+spec:
+  ports:
+    - name: mongodb
+      port: 27017
+      targetPort: 27017
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: mongodb-host-service
+  namespace: default
+subsets:
+  - addresses:
+      - ip: 192.168.49.1 # Matches bridge IP above
+    ports:
+      - port: 27017
+        name: mongodb
+        protocol: TCP
+
+
+# --- APPROACH B: DOCKER FOR DESKTOP / KIND (Alternative) ---
+# If you are running Docker Desktop with Kind, you can alternatively uncomment this Service
+# which uses externalName to resolve to "host.docker.internal" automatically.
+#
+# ---
+# apiVersion: v1
+# kind: Service
+# metadata:
+#   name: ollama-host-service-alt
+#   namespace: default
+# spec:
+#   type: ExternalName
+#   externalName: host.docker.internal
+#   ports:
+#   - port: 11434
+#     name: http
+
+
+# ============================================================================
+# FASTAPI APPLICATION DEPLOYMENT
+# ============================================================================
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-gateway
+  namespace: default
+  labels:
+    app: llm-gateway
+    tier: api
+spec:
+  replicas: 3 # High Availability
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: llm-gateway
+  template:
+    metadata:
+      labels:
+        app: llm-gateway
+      annotations:
+        # Standard annotations for automatic Prometheus metric scraping
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      securityContext:
+        # Standard Kubernetes container hardening best practices
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: llm-gateway
+          image: myregistry/llm-gateway:v1.0.0 # Push this to your local kind/minikube registry
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+              name: http
+          resources:
+            # Prevent noisy-neighbor problems inside the cluster
+            limits:
+              cpu: "1"
+              memory: "512Mi"
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+          env:
+            - name: OLLAMA_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: llm-gateway-config
+                  key: OLLAMA_MODEL
+            - name: EMBEDDING_MODEL
+              valueFrom:
+                configMapKeyRef:
+                  name: llm-gateway-config
+                  key: EMBEDDING_MODEL
+            - name: CACHE_SIMILARITY_THRESHOLD
+              valueFrom:
+                configMapKeyRef:
+                  name: llm-gateway-config
+                  key: CACHE_SIMILARITY_THRESHOLD
+            # Downstream dependency connection strings
+            - name: MONGO_URI
+              valueFrom:
+                configMapKeyRef:
+                  name: llm-gateway-config
+                  key: MONGO_URI
+            - name: OLLAMA_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: llm-gateway-config
+                  key: OLLAMA_URL
+          livenessProbe:
+            # Tells Kubernetes if the application container crashed or deadlocked
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            # Ensures Kubernetes doesn't route user queries unless Ollama & MongoDB are reachable
+            httpGet:
+              path: /ready
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 2
+
+# ============================================================================
+# CLUSTER SERVICE FOR LLM GATEWAY
+# ============================================================================
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-gateway-service
+  namespace: default
+  labels:
+    app: llm-gateway
+spec:
+  type: ClusterIP # Expose inside the cluster, use Ingress to open to external world
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+  selector:
+    app: llm-gateway
